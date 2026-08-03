@@ -82,3 +82,13 @@ PYTHONPATH=src /media/sean-gallagher/26tb-external/ml/nanochat/.venv/bin/python 
   examples/nanochat_smoke.py --nanochat-root /media/sean-gallagher/26tb-external/ml/nanochat \
   --task fixed-corpus --documents 16 --steps 300
 ```
+
+## Directional CUDA baseline
+
+Profile the eager reference path at a Nanochat-relevant 768-wide, 6-head,
+128-dimensional-head shape. This is deliberately a contention-sensitive
+baseline, not a performance claim.
+
+```bash
+uv run --extra dev python benchmarks/profile_reference.py
+```
