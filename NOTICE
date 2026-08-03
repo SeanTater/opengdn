@@ -1,0 +1,9 @@
+OpenGDN source code is licensed under the MIT License in LICENSE.
+
+This project implements the gated delta rule described in:
+"Gated Delta Networks: Improving Mamba2 with Delta Rule", Yang et al.,
+ICLR 2025, https://arxiv.org/abs/2412.06464.
+
+The paper and any local PDF copy are third-party material. They are not
+licensed by this repository's MIT license and are not distributed as part of
+the Python package.

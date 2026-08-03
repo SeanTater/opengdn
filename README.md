@@ -1,0 +1,84 @@
+# OpenGDN
+
+OpenGDN is a correctness-first, MIT-licensed PyTorch implementation of the
+Gated Delta Network recurrence from [Yang et al. (ICLR 2025)](https://arxiv.org/abs/2412.06464).
+It deliberately starts with a small eager reference implementation. That path
+is the output and gradient oracle for future `torch.compile`, Triton, and CUDA
+backends; it is not presented as a high-performance kernel.
+
+## Install
+
+```bash
+uv sync --extra dev
+```
+
+## Core operator
+
+```python
+import torch
+from opengdn import gated_delta
+
+B, T, H, K, V = 2, 32, 4, 16, 16
+q = torch.randn(B, T, H, K)
+k = torch.randn(B, T, H, K)
+v = torch.randn(B, T, H, V)
+alpha = torch.sigmoid(torch.randn(B, T, H))
+beta = torch.sigmoid(torch.randn(B, T, H))
+output, final_state = gated_delta(q, k, v, alpha, beta)
+```
+
+`q` and `k` have shape `[batch, time, heads, key_dim]`, `v` has shape
+`[batch, time, heads, value_dim]`, gates have shape `[batch, time, heads]`,
+and the recurrent state has shape `[batch, heads, value_dim, key_dim]`.
+Passing `final_state` as `state=` in the next call implements exact streaming
+continuation. The state participates in autograd; call `state.detach()` at
+your chosen truncated-BPTT boundary.
+
+## Mixer
+
+```python
+from opengdn import GatedDeltaMixer
+
+mixer = GatedDeltaMixer(d_model=256, num_heads=4, conv_kernel_size=4)
+x = torch.randn(2, 32, 256)
+y, state = mixer(x, return_state=True)
+```
+
+The mixer follows the paper's stated topology: projected causal short
+convolutions and SiLU for Q/K/V, L2-normalized Q/K, per-head alpha/beta gates,
+RMS-normalized recurrent output, and a SiLU output gate. The paper omits the
+exact Mamba2 alpha parameterization, so this implementation deliberately uses
+documented defaults: `alpha = sigmoid(alpha_logits)` and
+`beta = sigmoid(beta_logits)`.
+
+## Scope
+
+For exact mixer streaming, the returned `GatedDeltaMixerState` includes both
+the recurrent state and causal-convolution histories. Its `.detach()` method
+sets a truncated-BPTT boundary for all state tensors together.
+
+v0.1 supports dense, equal-length batch-first sequences on CPU and CUDA. It
+does not yet support ragged batches, reset masks, custom backward kernels, or
+performance backends. See `NOTICE` for attribution and licensing boundaries.
+
+## Nanochat integration smoke test
+
+The optional smoke harness leaves Nanochat unchanged, builds a tiny real
+Nanochat `GPT`, substitutes each attention mixer with `GatedDeltaMixer`, and
+trains a synthetic next-token task. It verifies finite loss, gradients through
+the OpenGDN path, and a decreasing loss; it is not a language-model benchmark.
+
+```bash
+PYTHONPATH=src /media/sean-gallagher/26tb-external/ml/nanochat/.venv/bin/python \
+  examples/nanochat_smoke.py --nanochat-root /media/sean-gallagher/26tb-external/ml/nanochat
+```
+
+To demonstrate literal training-set memorization rather than a simple
+transition rule, use a fixed corpus of random token documents. The harness
+also reports the loss after temporarily disabling the trained GDN mixers.
+
+```bash
+PYTHONPATH=src /media/sean-gallagher/26tb-external/ml/nanochat/.venv/bin/python \
+  examples/nanochat_smoke.py --nanochat-root /media/sean-gallagher/26tb-external/ml/nanochat \
+  --task fixed-corpus --documents 16 --steps 300
+```
