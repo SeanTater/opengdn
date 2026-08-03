@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -64,6 +65,8 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--throughput-warmup", type=int, default=0)
     parser.add_argument("--checkpoint-interval", type=int, default=4)
+    parser.add_argument("--profile", action="store_true",
+                        help="print a CUDA profiler table for the first post-warmup optimizer step")
     args = parser.parse_args()
     if not torch.cuda.is_available():
         raise RuntimeError("the Nanochat smoke test requires CUDA")
@@ -113,20 +116,26 @@ def main() -> None:
             # Nanochat's training loss uses ``view`` on targets, so provide
             # contiguous slices just as its packed dataloader does.
             tokens, targets = corpus[:, :-1].contiguous(), corpus[:, 1:].contiguous()
-        start_event, end_event = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        start_event.record()
-        optimizer.zero_grad(set_to_none=True)
-        loss = model(tokens, targets)
-        if not torch.isfinite(loss):
-            raise RuntimeError(f"non-finite loss at step {step}: {loss.item()}")
-        loss.backward()
-        gradient = model.transformer.h[0].attn.mixer.q_proj.weight.grad
-        if gradient is None or not torch.isfinite(gradient).all():
-            raise RuntimeError("OpenGDN query projection did not receive finite gradients")
-        gdn_grad_norm = gradient.float().norm().item()
-        optimizer.step()
-        end_event.record()
-        end_event.synchronize()
+        profile_step = args.profile and step == args.throughput_warmup
+        context = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]) \
+            if profile_step else nullcontext()
+        with context as profiler:
+            start_event, end_event = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start_event.record()
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(tokens, targets)
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"non-finite loss at step {step}: {loss.item()}")
+            loss.backward()
+            gradient = model.transformer.h[0].attn.mixer.q_proj.weight.grad
+            if gradient is None or not torch.isfinite(gradient).all():
+                raise RuntimeError("OpenGDN query projection did not receive finite gradients")
+            gdn_grad_norm = gradient.float().norm().item()
+            optimizer.step()
+            end_event.record()
+            end_event.synchronize()
+        if profile_step:
+            print(profiler.key_averages().table(sort_by="self_cuda_time_total", row_limit=25))
         if step >= args.throughput_warmup:
             measured_ms.append(start_event.elapsed_time(end_event))
         if step == 0:

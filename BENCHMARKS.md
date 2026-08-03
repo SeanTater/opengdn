@@ -117,3 +117,13 @@ gradient offsets raised it again to **23,763 tok/s** (`689.46 ms`), while also
 adding a multi-batch gradient-parity check. It is therefore a useful end-to-end
 reality check, not an admission pass. The long-shape chunkwise comparison was
 not usable: its BF16 gradient path became non-finite during the same smoke.
+
+### d12 CUDA attribution
+
+An optional `--profile` smoke run at the same d12 shape reported 657.9 ms of
+summed self CUDA time for one measured optimizer step. OpenGDN's Triton work
+was **64.1%** of it: `_backward_kernel` 278.6 ms (42.4%), `_replay_kernel`
+85.0 ms (12.9%), and `_forward_kernel` 56.1 ms (8.5%). The largest non-GDN
+entry was matrix multiplication at 76.2 ms (11.6%); copies and concatenations
+were 34.7 ms (5.3%) and 30.8 ms (4.7%). This confirms that reverse/replay is
+the dominant systems bottleneck, not surrounding Nanochat work.
