@@ -98,4 +98,5 @@ baseline, not a performance claim.
 ```bash
 uv run --extra dev python benchmarks/profile_reference.py
 uv run --extra dev python benchmarks/profile_reference.py --backend chunkwise
+uv run --extra dev python benchmarks/profile_reference.py --backend chunkwise --compile
 ```

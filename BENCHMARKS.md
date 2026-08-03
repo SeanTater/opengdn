@@ -37,6 +37,20 @@ enough to motivate a later idle-GPU confirmation.
 | mixer | 512 | forward | 41.60 | 21.56 | 832.7 | 134.4 |
 | mixer | 512 | forward + backward | 190.67 | 42.26 | 849.7 | 140.0 |
 
+### `torch.compile` screen on chunkwise
+
+The compile screen used the chunkwise command above with `--compile`; warmups
+excluded compilation time. The GPU was fully busy with 16.3 / 32.6 GiB already
+occupied, so this is a directional rejection screen rather than a final
+compiler benchmark.
+
+| mixer | T | direction | eager chunkwise ms | compiled ms |
+|---|---:|---|---:|---:|
+| mixer | 128 | forward | 7.17 | 7.13 |
+| mixer | 128 | forward + backward | 12.46 | 12.28 |
+| mixer | 512 | forward | 21.56 | 23.78 |
+| mixer | 512 | forward + backward | 42.26 | 44.23 |
+
 ## What this establishes
 
 - The reference is numerically usable at Nanochat-relevant head dimensions.
@@ -48,13 +62,14 @@ enough to motivate a later idle-GPU confirmation.
   incremental peak memory; confirm these directional ratios on an idle GPU.
 - Fine differences between forward-only timings remain uninterpretable under
   GPU contention.
+- `torch.compile` did not produce a meaningful improvement in this screen and
+  emitted Dynamo graph-break/recompile warnings around safety checks and mixed
+  forward/backward grad modes. Do not promote compiler work ahead of a custom
+  kernel based on this evidence.
 
 ## Optimization order
 
-1. Add an opt-in `torch.compile` profile and parity suite for the chunkwise
-   backend. It may remove Python dispatch/fuse elementwise work without
-   changing recurrence semantics.
-2. Use the chunkwise backend as the specification for a Triton/CUDA forward kernel and
+1. Use the chunkwise backend as the specification for a Triton/CUDA forward kernel and
    a recompute-aware custom backward, retaining the eager path as the oracle.
 
 Run the baseline with:
