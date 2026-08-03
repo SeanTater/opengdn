@@ -40,7 +40,8 @@ if triton is not None:
     # One program owns a small block of value rows for one (batch, head).
     # The rows are independent conditioned on K, so this is race-free while
     # retaining the token order inside the fixed-size chunk.
-    def _forward_kernel(q, k, v, alpha, beta, state_in, state_out, output, B: tl.constexpr, T: tl.constexpr,
+    def _forward_kernel(q, k, v, alpha, beta, state_in, state_out, output, total_time, start_index,
+                        B: tl.constexpr, T: tl.constexpr,
                         H: tl.constexpr, V: tl.constexpr, K: tl.constexpr, BLOCK_V: tl.constexpr,
                         BLOCK_K: tl.constexpr):
         pid = tl.program_id(0)
@@ -55,7 +56,7 @@ if triton is not None:
         state_base = ((b * H + h) * V + rows[:, None]) * K + cols[None, :]
         s = tl.load(state_in + state_base, mask=valid, other=0.0).to(tl.float32)
         for t in range(0, T):
-            sequence_base = (b * T + t) * H + h
+            sequence_base = (b * total_time + start_index + t) * H + h
             key = tl.load(k + sequence_base * K + cols, mask=cols < K, other=0.0).to(tl.float32)
             query = tl.load(q + sequence_base * K + cols, mask=cols < K, other=0.0).to(tl.float32)
             value = tl.load(v + sequence_base * V + rows, mask=rows < V, other=0.0).to(tl.float32)
@@ -73,7 +74,8 @@ if triton is not None:
     # Reverse each chunk in one program.  q/k and scalar-gate gradients are
     # reductions across V tiles, hence their FP32 atomic accumulation below.
     def _backward_kernel(q, k, v, alpha, beta, state_before, grad_output, grad_state_end, grad_state_start,
-                         grad_q, grad_k, grad_v, grad_alpha, grad_beta, B: tl.constexpr, T: tl.constexpr,
+                         grad_q, grad_k, grad_v, grad_alpha, grad_beta, total_time, start_index,
+                         B: tl.constexpr, T: tl.constexpr,
                          H: tl.constexpr, V: tl.constexpr, K: tl.constexpr, BLOCK_V: tl.constexpr,
                          BLOCK_K: tl.constexpr):
         pid = tl.program_id(0)
@@ -89,7 +91,7 @@ if triton is not None:
         g = tl.load(grad_state_end + state_base, mask=valid, other=0.0).to(tl.float32)
         for reverse_t in range(0, T):
             t = T - 1 - reverse_t
-            sequence_base = (b * T + t) * H + h
+            sequence_base = (b * total_time + start_index + t) * H + h
             history_base = (((b * H + h) * T + t) * V + rows[:, None]) * K + cols[None, :]
             previous = tl.load(state_before + history_base, mask=valid, other=0.0).to(tl.float32)
             key = tl.load(k + sequence_base * K + cols, mask=cols < K, other=0.0).to(tl.float32)
@@ -123,7 +125,8 @@ if triton is not None:
     # Backward needs S before every token.  Replay a chunk once into compact
     # FP32 scratch, then consume it in reverse; no forward autograd graph is
     # retained.
-    def _replay_kernel(k, v, alpha, beta, state_in, state_history, B: tl.constexpr, T: tl.constexpr,
+    def _replay_kernel(k, v, alpha, beta, state_in, state_history, total_time, start_index,
+                       B: tl.constexpr, T: tl.constexpr,
                        H: tl.constexpr, V: tl.constexpr, K: tl.constexpr, BLOCK_V: tl.constexpr,
                        BLOCK_K: tl.constexpr):
         pid = tl.program_id(0)
@@ -140,7 +143,7 @@ if triton is not None:
         for t in range(0, T):
             history_base = (((b * H + h) * T + t) * V + rows[:, None]) * K + cols[None, :]
             tl.store(state_history + history_base, s, mask=valid)
-            sequence_base = (b * T + t) * H + h
+            sequence_base = (b * total_time + start_index + t) * H + h
             key = tl.load(k + sequence_base * K + cols, mask=cols < K, other=0.0).to(tl.float32)
             value = tl.load(v + sequence_base * V + rows, mask=rows < V, other=0.0).to(tl.float32)
             a = tl.load(alpha + sequence_base).to(tl.float32)
@@ -237,21 +240,17 @@ def _forward_native(q: Tensor, k: Tensor, v: Tensor, alpha: Tensor, beta: Tensor
     num_warps = _num_warps(key_dim)
     state_work = state.float().contiguous()
     boundaries = [state_work]
-    outputs = []
+    output = torch.empty((batch, time, heads, value_dim), device=q.device, dtype=q.dtype)
     for start in range(0, time, chunk_size):
         stop = min(start + chunk_size, time)
         length = stop - start
-        q_chunk, k_chunk, v_chunk = (x[:, start:stop].contiguous() for x in (q, k, v))
-        a_chunk, b_chunk = alpha[:, start:stop].contiguous(), beta[:, start:stop].contiguous()
-        output = torch.empty((batch, length, heads, value_dim), device=q.device, dtype=q.dtype)
         next_state = torch.empty_like(state_work)
-        _forward_kernel[_grid(batch, heads, value_dim)](q_chunk, k_chunk, v_chunk, a_chunk, b_chunk, state_work, next_state, output,
+        _forward_kernel[_grid(batch, heads, value_dim)](q, k, v, alpha, beta, state_work, next_state, output, time, start,
                                B=batch, T=length, H=heads, V=value_dim, K=key_dim, BLOCK_V=block_v, BLOCK_K=block_k,
                                num_warps=num_warps)
-        outputs.append(output)
         state_work = next_state
         boundaries.append(state_work)
-    return torch.cat(outputs, dim=1), state_work.to(q.dtype), boundaries
+    return output, state_work.to(q.dtype), boundaries
 
 
 def _replay_boundary(q: Tensor, k: Tensor, v: Tensor, alpha: Tensor, beta: Tensor, checkpoints, target_chunk: int):
@@ -325,17 +324,15 @@ class _GatedDeltaTritonAutograd(torch.autograd.Function):
         for chunk_index, start in reversed(list(enumerate(range(0, time, 64)))):
             stop = min(start + 64, time)
             length = stop - start
-            q_chunk, k_chunk, v_chunk = (x[:, start:stop].contiguous() for x in (q, k, v))
-            a_chunk, b_chunk = alpha[:, start:stop].contiguous(), beta[:, start:stop].contiguous()
             history = torch.empty((batch, heads, length, value_dim, key_dim), device=q.device, dtype=torch.float32)
             boundary = _replay_boundary(q, k, v, alpha, beta, ctx.checkpoints, chunk_index)
-            _replay_kernel[_grid(batch, heads, value_dim)](k_chunk, v_chunk, a_chunk, b_chunk, boundary, history,
+            _replay_kernel[_grid(batch, heads, value_dim)](k, v, alpha, beta, boundary, history, time, start,
                                   B=batch, T=length, H=heads, V=value_dim, K=key_dim, BLOCK_V=block_v, BLOCK_K=block_k,
                                   num_warps=num_warps)
             grad_start = torch.empty_like(grad_end)
-            _backward_kernel[_grid(batch, heads, value_dim)](q_chunk, k_chunk, v_chunk, a_chunk, b_chunk, history, grad_output[:, start:stop].contiguous(),
-                                    grad_end, grad_start, grad_q[:, start:stop], grad_k[:, start:stop], grad_v[:, start:stop],
-                                    grad_alpha[:, start:stop], grad_beta[:, start:stop], B=batch, T=length, H=heads,
+            _backward_kernel[_grid(batch, heads, value_dim)](q, k, v, alpha, beta, history, grad_output,
+                                    grad_end, grad_start, grad_q, grad_k, grad_v,
+                                    grad_alpha, grad_beta, time, start, B=batch, T=length, H=heads,
                                     V=value_dim, K=key_dim, BLOCK_V=block_v, BLOCK_K=block_k, num_warps=num_warps)
             grad_end = grad_start
         full_gradients = [grad_q.to(q.dtype), grad_k.to(k.dtype), grad_v.to(v.dtype), grad_alpha.to(alpha.dtype),

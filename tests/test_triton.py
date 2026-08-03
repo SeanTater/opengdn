@@ -63,6 +63,30 @@ def test_triton_checkpoint_intervals_are_output_and_state_equivalent():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_triton_multi_batch_gradient_addressing_matches_chunkwise():
+    """Exercise full-sequence gradient offsets for the second batch element."""
+    torch.manual_seed(65)
+    base = (
+        torch.nn.functional.normalize(torch.randn(2, 71, 2, 17, device="cuda", dtype=torch.bfloat16), dim=-1),
+        torch.nn.functional.normalize(torch.randn(2, 71, 2, 17, device="cuda", dtype=torch.bfloat16), dim=-1),
+        torch.randn(2, 71, 2, 31, device="cuda", dtype=torch.bfloat16),
+        torch.full((2, 71, 2), 0.8, device="cuda", dtype=torch.bfloat16),
+        torch.full((2, 71, 2), 0.4, device="cuda", dtype=torch.bfloat16),
+        torch.randn(2, 2, 31, 17, device="cuda", dtype=torch.bfloat16),
+    )
+
+    def gradients(function):
+        inputs = tuple(item.detach().requires_grad_() for item in base)
+        output, final_state = function(*inputs)
+        return torch.autograd.grad(output.float().square().mean() + final_state.float().square().mean(), inputs)
+
+    actual = gradients(gated_delta_triton)
+    expected = gradients(lambda *args: gated_delta_chunkwise(*args, chunk_size=64))
+    for actual_gradient, expected_gradient in zip(actual, expected):
+        torch.testing.assert_close(actual_gradient, expected_gradient, rtol=5e-2, atol=5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
 @pytest.mark.parametrize("key_dim,value_dim,time", [(1, 5, 64), (17, 31, 71), (128, 128, 128), (512, 7, 65)])
 def test_triton_supported_cuda_bf16_matches_chunkwise_outputs_and_gradients(key_dim, value_dim, time):
     torch.manual_seed(63 + key_dim)

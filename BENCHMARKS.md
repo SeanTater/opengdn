@@ -112,6 +112,8 @@ reported 100% utilization. This is 35.0% of the 60k contended target and 15.0%
 of the 140k idle target. Saving every chunk boundary
 (`--checkpoint-interval=1`) raised the same smoke to **23,538 tok/s**
 (`696.06 ms`), or 39.2% of the contended target, at the expected higher saved-
-state memory cost. It is therefore a useful end-to-end reality check, not an
-admission pass. The long-shape chunkwise comparison was not usable: its BF16
-gradient path became non-finite during the same smoke.
+state memory cost. Removing 64-token input copies and using full-sequence
+gradient offsets raised it again to **23,763 tok/s** (`689.46 ms`), while also
+adding a multi-batch gradient-parity check. It is therefore a useful end-to-end
+reality check, not an admission pass. The long-shape chunkwise comparison was
+not usable: its BF16 gradient path became non-finite during the same smoke.
