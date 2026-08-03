@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from .chunkwise import gated_delta_chunkwise
 from .reference import gated_delta
+from .triton import gated_delta_triton
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ class GatedDeltaMixer(nn.Module):
         norm_eps: float = 1e-6,
         backend: str = "reference",
         chunk_size: int = 64,
+        checkpoint_interval: int = 4,
     ) -> None:
         super().__init__()
         if d_model <= 0 or num_heads <= 0:
@@ -99,16 +101,19 @@ class GatedDeltaMixer(nn.Module):
             head_dim = d_model // num_heads
         if head_dim <= 0:
             raise ValueError("head_dim must be positive")
-        if backend not in {"reference", "chunkwise"}:
-            raise ValueError("backend must be 'reference' or 'chunkwise'")
+        if backend not in {"reference", "chunkwise", "triton"}:
+            raise ValueError("backend must be 'reference', 'chunkwise', or 'triton'")
         if chunk_size < 1:
             raise ValueError("chunk_size must be at least 1")
+        if checkpoint_interval < 1:
+            raise ValueError("checkpoint_interval must be at least 1")
 
         self.d_model = d_model
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.backend = backend
         self.chunk_size = chunk_size
+        self.checkpoint_interval = checkpoint_interval
         inner_dim = num_heads * head_dim
         self.q_proj = nn.Linear(d_model, inner_dim)
         self.k_proj = nn.Linear(d_model, inner_dim)
@@ -136,6 +141,10 @@ class GatedDeltaMixer(nn.Module):
         inner_dim = self.num_heads * self.head_dim
         if state is not None and not isinstance(state, GatedDeltaMixerState):
             raise TypeError("state must be GatedDeltaMixerState or None")
+        # Conv1d returns a time/channel transpose view.  The strict Triton
+        # contract deliberately rejects arbitrary strides, so materialize the
+        # three core inputs here rather than silently falling back after the
+        # projection/conv work has already happened.
         reshape = lambda tensor: tensor.reshape(batch, time, self.num_heads, self.head_dim)
         q_raw, q_cache = self.q_conv(self.q_proj(x), None if state is None else state.q_conv)
         k_raw, k_cache = self.k_conv(self.k_proj(x), None if state is None else state.k_conv)
@@ -145,11 +154,19 @@ class GatedDeltaMixer(nn.Module):
         v = F.silu(v_raw)
         alpha = torch.sigmoid(self.alpha_proj(x))
         beta = torch.sigmoid(self.beta_proj(x))
-        recurrence = gated_delta if self.backend == "reference" else gated_delta_chunkwise
+        recurrence = {
+            "reference": gated_delta,
+            "chunkwise": gated_delta_chunkwise,
+            "triton": gated_delta_triton,
+        }[self.backend]
         kwargs = {} if self.backend == "reference" else {"chunk_size": self.chunk_size}
-        output, recurrent = recurrence(
-            reshape(q), reshape(k), reshape(v), alpha, beta, None if state is None else state.recurrent, **kwargs
-        )
+        if self.backend == "triton":
+            kwargs["checkpoint_interval"] = self.checkpoint_interval
+        q_core, k_core, v_core = reshape(q), reshape(k), reshape(v)
+        if self.backend == "triton":
+            q_core, k_core, v_core = q_core.contiguous(), k_core.contiguous(), v_core.contiguous()
+            alpha, beta = alpha.contiguous(), beta.contiguous()
+        output, recurrent = recurrence(q_core, k_core, v_core, alpha, beta, None if state is None else state.recurrent, **kwargs)
         output = output.reshape(batch, time, inner_dim)
         output = self.output_norm(output) * F.silu(self.gate_proj(x))
         output = self.out_proj(output)

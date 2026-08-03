@@ -40,6 +40,13 @@ gradient contract as `gated_delta`; the token-by-token function remains the
 correctness oracle. Select it in the mixer with
 `GatedDeltaMixer(..., backend="chunkwise", chunk_size=64)`.
 
+`gated_delta_triton(...)` is an opt-in CUDA/BF16 entry point with the same
+operator and streaming-state contract.  It targets contiguous inputs, a
+64-token chunk, and key/value dimensions up to 512; `resolve_backend(...)`
+reports whether that contract was selected or the exact chunkwise fallback ran.
+Its first-order forward/backward kernels use FP32 state/accumulation with BF16
+public tensors; higher-order gradients replay the chunkwise PyTorch oracle.
+
 ## Mixer
 
 ```python
@@ -99,4 +106,5 @@ baseline, not a performance claim.
 uv run --extra dev python benchmarks/profile_reference.py
 uv run --extra dev python benchmarks/profile_reference.py --backend chunkwise
 uv run --extra dev python benchmarks/profile_reference.py --backend chunkwise --compile
+uv run --extra triton --extra dev python benchmarks/profile_reference.py --backend triton
 ```

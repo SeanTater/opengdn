@@ -633,14 +633,18 @@ dev = [
     { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pytest" },
 ]
+triton = [
+    { name = "triton" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "numpy", marker = "extra == 'dev'", specifier = ">=1.26" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "torch", specifier = ">=2.1" },
+    { name = "triton", marker = "extra == 'triton'", specifier = ">=3.0" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["dev", "triton"]
 
 [[package]]
 name = "packaging"

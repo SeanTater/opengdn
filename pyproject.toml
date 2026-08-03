@@ -22,6 +22,7 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = ["numpy>=1.26", "pytest>=8.0"]
+triton = ["triton>=3.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
