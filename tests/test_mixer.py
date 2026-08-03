@@ -44,3 +44,36 @@ def test_mixer_state_can_be_detached_at_bptt_boundary():
     _, state = mixer(torch.randn(1, 2, 8, requires_grad=True), return_state=True)
     assert state.recurrent.requires_grad
     assert not state.detach().recurrent.requires_grad
+
+
+def test_chunkwise_mixer_matches_reference_mixer():
+    torch.manual_seed(13)
+    reference = GatedDeltaMixer(d_model=12, num_heads=3, backend="reference").eval().double()
+    chunkwise = GatedDeltaMixer(d_model=12, num_heads=3, backend="chunkwise", chunk_size=3).eval().double()
+    chunkwise.load_state_dict(reference.state_dict())
+    x = torch.randn(2, 7, 12, dtype=torch.float64)
+    reference_output, reference_state = reference(x, return_state=True)
+    chunkwise_output, chunkwise_state = chunkwise(x, return_state=True)
+    torch.testing.assert_close(chunkwise_output, reference_output, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(chunkwise_state.recurrent, reference_state.recurrent, rtol=1e-10, atol=1e-10)
+
+
+def test_chunkwise_mixer_gradients_match_reference_mixer():
+    torch.manual_seed(14)
+    reference = GatedDeltaMixer(d_model=8, num_heads=2, backend="reference").double()
+    chunkwise = GatedDeltaMixer(d_model=8, num_heads=2, backend="chunkwise", chunk_size=3).double()
+    chunkwise.load_state_dict(reference.state_dict())
+
+    def gradients(mixer):
+        # Use the same input for each independently constructed autograd graph.
+        x = input_data.detach().clone().requires_grad_()
+        output, state = mixer(x, return_state=True)
+        (output.square().mean() + state.recurrent.square().mean()).backward()
+        return x.grad, {name: parameter.grad for name, parameter in mixer.named_parameters()}
+
+    input_data = torch.randn(1, 7, 8, dtype=torch.float64)
+    reference_x_grad, reference_grads = gradients(reference)
+    chunkwise_x_grad, chunkwise_grads = gradients(chunkwise)
+    torch.testing.assert_close(chunkwise_x_grad, reference_x_grad, rtol=1e-9, atol=1e-10)
+    for name, gradient in chunkwise_grads.items():
+        torch.testing.assert_close(gradient, reference_grads[name], rtol=1e-9, atol=1e-10)

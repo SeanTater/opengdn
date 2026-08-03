@@ -8,6 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .chunkwise import gated_delta_chunkwise
 from .reference import gated_delta
 
 
@@ -86,6 +87,8 @@ class GatedDeltaMixer(nn.Module):
         head_dim: int | None = None,
         conv_kernel_size: int = 4,
         norm_eps: float = 1e-6,
+        backend: str = "reference",
+        chunk_size: int = 64,
     ) -> None:
         super().__init__()
         if d_model <= 0 or num_heads <= 0:
@@ -96,10 +99,16 @@ class GatedDeltaMixer(nn.Module):
             head_dim = d_model // num_heads
         if head_dim <= 0:
             raise ValueError("head_dim must be positive")
+        if backend not in {"reference", "chunkwise"}:
+            raise ValueError("backend must be 'reference' or 'chunkwise'")
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be at least 1")
 
         self.d_model = d_model
         self.num_heads = num_heads
         self.head_dim = head_dim
+        self.backend = backend
+        self.chunk_size = chunk_size
         inner_dim = num_heads * head_dim
         self.q_proj = nn.Linear(d_model, inner_dim)
         self.k_proj = nn.Linear(d_model, inner_dim)
@@ -136,8 +145,10 @@ class GatedDeltaMixer(nn.Module):
         v = F.silu(v_raw)
         alpha = torch.sigmoid(self.alpha_proj(x))
         beta = torch.sigmoid(self.beta_proj(x))
-        output, recurrent = gated_delta(
-            reshape(q), reshape(k), reshape(v), alpha, beta, None if state is None else state.recurrent
+        recurrence = gated_delta if self.backend == "reference" else gated_delta_chunkwise
+        kwargs = {} if self.backend == "reference" else {"chunk_size": self.chunk_size}
+        output, recurrent = recurrence(
+            reshape(q), reshape(k), reshape(v), alpha, beta, None if state is None else state.recurrent, **kwargs
         )
         output = output.reshape(batch, time, inner_dim)
         output = self.output_norm(output) * F.silu(self.gate_proj(x))

@@ -23,22 +23,38 @@ cross-project benchmark or a model-training throughput claim.
 | mixer | 512 | forward | 39.73 | 51,549 | 832.7 |
 | mixer | 512 | forward + backward | 190.07 | 10,775 | 849.7 |
 
+### Immediate paired chunkwise comparison
+
+The following reference rerun and chunkwise run used the same command and
+shape above, with the GPU fully busy and 16.3 / 32.6 GiB occupied at reference
+sampling. They remain directional, but the backward/memory changes are large
+enough to motivate a later idle-GPU confirmation.
+
+| component | T | direction | reference ms | chunkwise ms | reference MiB | chunkwise MiB |
+|---|---:|---|---:|---:|---:|---:|
+| mixer | 128 | forward | 9.28 | 7.17 | 208.6 | 35.4 |
+| mixer | 128 | forward + backward | 45.14 | 12.46 | 210.8 | 35.4 |
+| mixer | 512 | forward | 41.60 | 21.56 | 832.7 | 134.4 |
+| mixer | 512 | forward + backward | 190.67 | 42.26 | 849.7 | 140.0 |
+
 ## What this establishes
 
 - The reference is numerically usable at Nanochat-relevant head dimensions.
-- Latency and backward activation memory grow approximately linearly with
-  sequence length, matching the explicit token recurrence.
-- Fine differences between operator and mixer backward timings are not
-  interpretable under GPU contention. Repeat on an idle GPU before judging
-  small deltas.
+- The reference latency and backward activation memory grow approximately
+  linearly with sequence length, matching the explicit token recurrence.
+- The chunkwise path substantially reduces the number of sequential Python
+  steps and saved recurrence states. Its paired forward/backward baseline is
+  3.6x faster at T=128 and 4.5x faster at T=512, with roughly 6x lower
+  incremental peak memory; confirm these directional ratios on an idle GPU.
+- Fine differences between forward-only timings remain uninterpretable under
+  GPU contention.
 
 ## Optimization order
 
-1. Add an opt-in `torch.compile` profile and parity suite. It may remove Python
-   dispatch/fuse elementwise work without changing recurrence semantics.
-2. Implement the paper's chunkwise algorithm as a second, tested PyTorch
-   backend. Compare its output/gradients to `gated_delta` before timing it.
-3. Use that backend as the specification for a Triton/CUDA forward kernel and
+1. Add an opt-in `torch.compile` profile and parity suite for the chunkwise
+   backend. It may remove Python dispatch/fuse elementwise work without
+   changing recurrence semantics.
+2. Use the chunkwise backend as the specification for a Triton/CUDA forward kernel and
    a recompute-aware custom backward, retaining the eager path as the oracle.
 
 Run the baseline with:

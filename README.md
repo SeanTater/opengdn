@@ -34,6 +34,12 @@ Passing `final_state` as `state=` in the next call implements exact streaming
 continuation. The state participates in autograd; call `state.detach()` at
 your chosen truncated-BPTT boundary.
 
+`gated_delta_chunkwise(..., chunk_size=64)` provides a second PyTorch backend
+using the paper's extended-WY chunk decomposition. It has the same output and
+gradient contract as `gated_delta`; the token-by-token function remains the
+correctness oracle. Select it in the mixer with
+`GatedDeltaMixer(..., backend="chunkwise", chunk_size=64)`.
+
 ## Mixer
 
 ```python
@@ -59,7 +65,7 @@ sets a truncated-BPTT boundary for all state tensors together.
 
 v0.1 supports dense, equal-length batch-first sequences on CPU and CUDA. It
 does not yet support ragged batches, reset masks, custom backward kernels, or
-performance backends. See `NOTICE` for attribution and licensing boundaries.
+custom performance kernels. See `NOTICE` for attribution and licensing boundaries.
 
 ## Nanochat integration smoke test
 
@@ -85,10 +91,11 @@ PYTHONPATH=src /media/sean-gallagher/26tb-external/ml/nanochat/.venv/bin/python 
 
 ## Directional CUDA baseline
 
-Profile the eager reference path at a Nanochat-relevant 768-wide, 6-head,
+Profile either PyTorch backend at a Nanochat-relevant 768-wide, 6-head,
 128-dimensional-head shape. This is deliberately a contention-sensitive
 baseline, not a performance claim.
 
 ```bash
 uv run --extra dev python benchmarks/profile_reference.py
+uv run --extra dev python benchmarks/profile_reference.py --backend chunkwise
 ```

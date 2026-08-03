@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import torch
 
-from opengdn import GatedDeltaMixer, gated_delta
+from opengdn import GatedDeltaMixer, gated_delta, gated_delta_chunkwise
 
 
 @dataclass
@@ -52,6 +52,7 @@ def main() -> None:
     parser.add_argument("--lengths", type=int, nargs="+", default=[128, 512])
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=15)
+    parser.add_argument("--backend", choices=("reference", "chunkwise"), default="reference")
     args = parser.parse_args()
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for this profiling harness")
@@ -59,6 +60,8 @@ def main() -> None:
     torch.manual_seed(0)
     device, dtype = torch.device("cuda"), torch.bfloat16
     heads, head_dim, d_model = 6, 128, 768
+    operator = gated_delta if args.backend == "reference" else gated_delta_chunkwise
+    operator_kwargs = {} if args.backend == "reference" else {"chunk_size": 64}
     results = []
     for length in args.lengths:
         q = torch.randn(args.batch_size, length, heads, head_dim, device=device, dtype=dtype)
@@ -66,18 +69,18 @@ def main() -> None:
         v = torch.randn_like(q)
         alpha = torch.sigmoid(torch.randn(args.batch_size, length, heads, device=device)).to(dtype)
         beta = torch.sigmoid(torch.randn(args.batch_size, length, heads, device=device)).to(dtype)
-        results.append(measure("operator", length, "forward", args.batch_size, lambda: gated_delta(q, k, v, alpha, beta), args.warmup, args.repeats))
+        results.append(measure("operator", length, "forward", args.batch_size, lambda: operator(q, k, v, alpha, beta, **operator_kwargs), args.warmup, args.repeats))
 
         q, k, v = (tensor.detach().requires_grad_() for tensor in (q, k, v))
         alpha, beta = (tensor.detach().requires_grad_() for tensor in (alpha, beta))
         def operator_backward():
-            output, state = gated_delta(q, k, v, alpha, beta)
+            output, state = operator(q, k, v, alpha, beta, **operator_kwargs)
             (output.float().mean() + state.float().mean()).backward()
             for tensor in (q, k, v, alpha, beta):
                 tensor.grad = None
         results.append(measure("operator", length, "forward+backward", args.batch_size, operator_backward, args.warmup, args.repeats))
 
-        mixer = GatedDeltaMixer(d_model=d_model, num_heads=heads).to(device=device, dtype=dtype)
+        mixer = GatedDeltaMixer(d_model=d_model, num_heads=heads, backend=args.backend).to(device=device, dtype=dtype)
         x = torch.randn(args.batch_size, length, d_model, device=device, dtype=dtype)
         results.append(measure("mixer", length, "forward", args.batch_size, lambda: mixer(x), args.warmup, args.repeats))
 
@@ -88,7 +91,7 @@ def main() -> None:
             x.grad = None
         results.append(measure("mixer", length, "forward+backward", args.batch_size, mixer_backward, args.warmup, args.repeats))
 
-    print(f"GPU: {torch.cuda.get_device_name()} | torch={torch.__version__} | dtype={dtype} | batch={args.batch_size}")
+    print(f"GPU: {torch.cuda.get_device_name()} | torch={torch.__version__} | backend={args.backend} | dtype={dtype} | batch={args.batch_size}")
     print("| component | T | direction | median ms | tok/s | incremental peak MiB |")
     print("|---|---:|---|---:|---:|---:|")
     for result in results:
