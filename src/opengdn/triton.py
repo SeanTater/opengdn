@@ -317,9 +317,9 @@ def _block_v(value_dim: int) -> int:
 
 
 def _num_warps(key_dim: int) -> int:
-    """One scheduling point, kept separate from the shape policy for tuning."""
+    """Eight warps are best on the d12 SM120 contended screen."""
     del key_dim
-    return 4
+    return 8
 
 
 def _wy_system64_native(k: Tensor, alpha: Tensor, beta: Tensor) -> tuple[Tensor, Tensor] | None:
@@ -410,7 +410,7 @@ def _forward_native(q: Tensor, k: Tensor, v: Tensor, alpha: Tensor, beta: Tensor
         next_state = torch.empty_like(state_work)
         _forward_kernel[_grid(batch, heads, value_dim)](q, k, v, alpha, beta, state_work, next_state, output, time, start,
                                B=batch, T=length, H=heads, V=value_dim, K=key_dim, BLOCK_V=block_v, BLOCK_K=block_k,
-                               num_warps=num_warps)
+                               num_warps=num_warps, num_stages=3)
         state_work = next_state
         boundaries.append(state_work)
     return output, state_work.to(q.dtype), boundaries

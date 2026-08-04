@@ -2,17 +2,50 @@
 
 OpenGDN is a correctness-first, MIT-licensed PyTorch implementation of the
 Gated Delta Network recurrence from [Yang et al. (ICLR 2025)](https://arxiv.org/abs/2412.06464).
-It deliberately starts with a small eager reference implementation. That path
-is the output and gradient oracle for future `torch.compile`, Triton, and CUDA
-backends; it is not presented as a high-performance kernel.
+Use the mixer as an ordinary PyTorch module. On supported CUDA/BF16 inputs it
+selects the accelerated Triton path by default; everywhere else it safely uses
+the exact PyTorch implementation.
 
 ## Install
 
+For normal use:
+
 ```bash
-uv sync --extra dev
+pip install opengdn
 ```
 
-## Core operator
+For the CUDA/Triton acceleration, install the optional extra after installing
+the PyTorch build appropriate for your CUDA system:
+
+```bash
+pip install 'opengdn[triton]'
+```
+
+For a source checkout and tests:
+
+```bash
+uv sync --extra dev --extra triton
+```
+
+## Quick start
+
+```python
+import torch
+from opengdn import GatedDeltaMixer
+
+mixer = GatedDeltaMixer(d_model=256, num_heads=4).cuda().bfloat16()
+x = torch.randn(2, 32, 256, device="cuda", dtype=torch.bfloat16)
+y, state = mixer(x, return_state=True)
+
+# Continue an exact stream, or use state.detach() to start truncated BPTT.
+next_y, next_state = mixer(x, state=state, return_state=True)
+```
+
+There is no CUDA backend switch to manage for ordinary use. The default uses
+the fast path whenever its CUDA/BF16 contract is met and otherwise preserves
+the same operator semantics with an exact fallback.
+
+## Core operator reference
 
 ```python
 import torch
@@ -37,11 +70,11 @@ your chosen truncated-BPTT boundary.
 `gated_delta_chunkwise(..., chunk_size=64)` provides a second PyTorch backend
 using the paper's extended-WY chunk decomposition. It has the same output and
 gradient contract as `gated_delta`; the token-by-token function remains the
-correctness oracle. It is an explicit slower opt-out; select it in the mixer with
-`GatedDeltaMixer(..., backend="chunkwise", chunk_size=64)`.
+correctness oracle. It is an explicit slower opt-out, intended for debugging
+and verification: `GatedDeltaMixer(..., backend="chunkwise", chunk_size=64)`.
 
-`gated_delta_triton(...)` is the default mixer backend for CUDA/BF16 training, with the same
-operator and streaming-state contract.  It targets contiguous inputs, a
+`gated_delta_triton(...)` is the default mixer backend for CUDA/BF16 training,
+with the same operator and streaming-state contract. It targets contiguous inputs, a
 64-token chunk, and key/value dimensions up to 512; `resolve_backend(...)`
 reports whether that contract was selected or the exact chunkwise fallback ran.
 Its native forward uses FP32 state arithmetic with BF16 public tensors. Its
@@ -53,9 +86,10 @@ gradients replay the chunkwise PyTorch oracle.
 For the d12 K=V=128 CUDA contract, 64-token reverse blocks compile with
 Inductor by default and internal FP32 matrix products use TF32 tensor cores.
 The fixed-shape Nanochat smoke also captures its training step in a CUDA graph
-by default. Disable any of these only with the explicit `--no-*` smoke flags
-or `OPENGDN_DISABLE_*` environment variables; OpenGDN emits a performance
-warning when a slower path is selected.
+and uses Inductor's one-time CUDA kernel autotuner by default. These are
+deliberately opt-out (`--no-*` smoke flags or `OPENGDN_DISABLE_*` environment
+variables), and OpenGDN emits a performance warning when a slower path is
+selected.
 
 ## Mixer
 
@@ -81,8 +115,9 @@ the recurrent state and causal-convolution histories. Its `.detach()` method
 sets a truncated-BPTT boundary for all state tensors together.
 
 v0.1 supports dense, equal-length batch-first sequences on CPU and CUDA. It
-does not yet support ragged batches, reset masks, custom backward kernels, or
-custom performance kernels. See `NOTICE` for attribution and licensing boundaries.
+does not yet support ragged batches or reset masks. The CUDA path is specialized
+for the supported dense BF16 contract and falls back exactly when that contract
+does not apply. See `NOTICE` for attribution and licensing boundaries.
 
 ## Nanochat integration smoke test
 
@@ -92,8 +127,8 @@ trains a synthetic next-token task. It verifies finite loss, gradients through
 the OpenGDN path, and a decreasing loss; it is not a language-model benchmark.
 
 ```bash
-PYTHONPATH=src /media/sean-gallagher/26tb-external/ml/nanochat/.venv/bin/python \
-  examples/nanochat_smoke.py --nanochat-root /media/sean-gallagher/26tb-external/ml/nanochat
+uv run --extra dev --extra triton python examples/nanochat_smoke.py \
+  --nanochat-root /path/to/nanochat
 ```
 
 To demonstrate literal training-set memorization rather than a simple
@@ -101,9 +136,8 @@ transition rule, use a fixed corpus of random token documents. The harness
 also reports the loss after temporarily disabling the trained GDN mixers.
 
 ```bash
-PYTHONPATH=src /media/sean-gallagher/26tb-external/ml/nanochat/.venv/bin/python \
-  examples/nanochat_smoke.py --nanochat-root /media/sean-gallagher/26tb-external/ml/nanochat \
-  --task fixed-corpus --documents 16 --steps 300
+uv run --extra dev --extra triton python examples/nanochat_smoke.py \
+  --nanochat-root /path/to/nanochat --task fixed-corpus --documents 16 --steps 300
 ```
 
 ## Directional CUDA baseline

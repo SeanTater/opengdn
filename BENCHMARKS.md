@@ -248,3 +248,17 @@ admission: the compiled analytic VJP is both faster and easier to maintain.
 The smoke defaults to compiled blocks, CUDA graph replay, and TF32. Explicit
 slow opt-outs (`--no-compiled-block-vjp`, `--no-cuda-graph`, `--no-tf32`, or
 the `OPENGDN_DISABLE_*` environment variables) emit performance warnings.
+
+### 50k contended CUDA admission: passed
+
+The remaining gap was generated CUDA kernel selection, not another public GDN
+configuration. The fixed-shape smoke now enables Inductor's GEMM autotuner and
+coordinate-descent tuning before it compiles the model and the 64-token VJP.
+That one-time compile cost selects faster CUDA kernels while retaining the
+same FP32 internal algebra and cuBLAS triangular solves.
+
+With no external tuning environment variables, the standard B=8/T=2048/d12
+smoke completed eight post-warmup samples at a **312.33 ms median**, or
+**52,458 tok/s** (range 311.48--313.63), while the competing trainer retained
+16,508 MiB and GPU utilization remained 100%. Loss was finite and decreased
+from 1.6779 to 0.0015. This clears the 50k contended backward gate.

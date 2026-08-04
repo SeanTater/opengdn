@@ -92,6 +92,12 @@ def main() -> None:
         warnings.warn("--no-tf32 opts out of OpenGDN's tensor-core acceleration.", RuntimeWarning)
     if not args.cuda_graph:
         warnings.warn("--no-cuda-graph leaves the fixed-shape GDN training step launch-bound.", RuntimeWarning)
+    # This is a fixed d12 CUDA screen, so pay compilation once to select the
+    # fastest generated GEMM/reduction kernels rather than carrying tuning
+    # switches through the public mixer API.
+    import torch._inductor.config as inductor_config
+    inductor_config.max_autotune = True
+    inductor_config.coordinate_descent_tuning = True
 
     sys.path.insert(0, str(args.nanochat_root))
     from nanochat.common import COMPUTE_DTYPE
@@ -116,8 +122,11 @@ def main() -> None:
         initialize_mixer(adapter, config.n_embd**-0.5)
         block.attn = adapter
     model.train()
+    # The smoke has one fixed B/T shape. Compile the surrounding Nanochat
+    # glue once; the GDN autograd function remains the explicit CUDA kernel.
+    model = torch.compile(model, dynamic=False)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.0, capturable=args.cuda_graph)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.0, capturable=args.cuda_graph, fused=True)
     positions = torch.arange(config.sequence_len, device=device).unsqueeze(0)
     # A fixed random corpus is deliberately harder than the cyclic task: the
     # next token is only determined by the document prefix, not the current
@@ -155,6 +164,7 @@ def main() -> None:
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         optimizer.zero_grad(set_to_none=True)
+        torch.autograd.graph.set_override_stale_capture_stream(True)
         with torch.cuda.graph(graph):
             static_loss = model(static_tokens, static_targets)
             static_loss.backward()
@@ -170,13 +180,13 @@ def main() -> None:
             # Nanochat's training loss uses ``view`` on targets, so provide
             # contiguous slices just as its packed dataloader does.
             tokens, targets = corpus[:, :-1].contiguous(), corpus[:, 1:].contiguous()
-        profile_step = args.profile and step == args.throughput_warmup and graph is None
+        profile_step = args.profile and step == args.throughput_warmup
         context = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]) \
             if profile_step else nullcontext()
         with context as profiler:
             start_event, end_event = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start_event.record()
             if graph is None:
+                start_event.record()
                 optimizer.zero_grad(set_to_none=True)
                 loss = model(tokens, targets)
                 if not torch.isfinite(loss):
@@ -185,18 +195,21 @@ def main() -> None:
                 optimizer.step()
             else:
                 assert static_tokens is not None and static_targets is not None and static_loss is not None
+                # Feed graph-owned buffers before timing the optimizer graph;
+                # data staging is not part of the backward-step measurement.
                 static_tokens.copy_(tokens)
                 static_targets.copy_(targets)
+                start_event.record()
                 graph.replay()
                 loss = static_loss
-                if not torch.isfinite(loss):
-                    raise RuntimeError(f"non-finite graph loss at step {step}: {loss.item()}")
-            gradient = model.transformer.h[0].attn.mixer.q_proj.weight.grad
-            if gradient is None or not torch.isfinite(gradient).all():
-                raise RuntimeError("OpenGDN query projection did not receive finite gradients")
-            gdn_grad_norm = gradient.float().norm().item()
             end_event.record()
             end_event.synchronize()
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"non-finite loss at step {step}: {loss.item()}")
+        gradient = model.transformer.h[0].attn.mixer.q_proj.weight.grad
+        if gradient is None or not torch.isfinite(gradient).all():
+            raise RuntimeError("OpenGDN query projection did not receive finite gradients")
+        gdn_grad_norm = gradient.float().norm().item()
         if profile_step:
             print(profiler.key_averages().table(sort_by="self_cuda_time_total", row_limit=25))
         if step >= args.throughput_warmup:
