@@ -37,15 +37,25 @@ your chosen truncated-BPTT boundary.
 `gated_delta_chunkwise(..., chunk_size=64)` provides a second PyTorch backend
 using the paper's extended-WY chunk decomposition. It has the same output and
 gradient contract as `gated_delta`; the token-by-token function remains the
-correctness oracle. Select it in the mixer with
+correctness oracle. It is an explicit slower opt-out; select it in the mixer with
 `GatedDeltaMixer(..., backend="chunkwise", chunk_size=64)`.
 
-`gated_delta_triton(...)` is an opt-in CUDA/BF16 entry point with the same
+`gated_delta_triton(...)` is the default mixer backend for CUDA/BF16 training, with the same
 operator and streaming-state contract.  It targets contiguous inputs, a
 64-token chunk, and key/value dimensions up to 512; `resolve_backend(...)`
 reports whether that contract was selected or the exact chunkwise fallback ran.
-Its first-order forward/backward kernels use FP32 state/accumulation with BF16
-public tensors; higher-order gradients replay the chunkwise PyTorch oracle.
+Its native forward uses FP32 state arithmetic with BF16 public tensors. Its
+first-order reverse is an exact 64-token extended-WY block VJP: it retains
+FP32 chunk boundaries and recomputes compact 64x64 systems plus 64x(K+V)
+solve factors, rather than retaining a token-state replay history. Higher-order
+gradients replay the chunkwise PyTorch oracle.
+
+For the d12 K=V=128 CUDA contract, 64-token reverse blocks compile with
+Inductor by default and internal FP32 matrix products use TF32 tensor cores.
+The fixed-shape Nanochat smoke also captures its training step in a CUDA graph
+by default. Disable any of these only with the explicit `--no-*` smoke flags
+or `OPENGDN_DISABLE_*` environment variables; OpenGDN emits a performance
+warning when a slower path is selected.
 
 ## Mixer
 

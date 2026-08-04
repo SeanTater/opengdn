@@ -127,3 +127,124 @@ was **64.1%** of it: `_backward_kernel` 278.6 ms (42.4%), `_replay_kernel`
 entry was matrix multiplication at 76.2 ms (11.6%); copies and concatenations
 were 34.7 ms (5.3%) and 30.8 ms (4.7%). This confirms that reverse/replay is
 the dominant systems bottleneck, not surrounding Nanochat work.
+
+## 2026-08-03: blocked extended-WY backward -- underflow fix, not promoted
+
+The replay/history reverse was replaced with an exact 64-token extended-WY
+VJP. CUDA parity passed for BF16 d12 head width (`K=V=128`) at `T=64`, `71`,
+and `2048`, including a nonzero initial recurrent state; the full suite was
+`31 passed`. The normal VJP recomputes a `64x64` unit-lower system and
+`64x(K+V)` factors per batch/head block, and retains only FP32 chunk
+boundaries. At B=8, H=6, K=V=128 this changes the old per-active-chunk replay
+history from 192 MiB (`64*V*K`) to about 12.8 MiB of WY systems/factors; all 33
+boundaries for T=2048 retain about 99 MiB.
+
+The first blocked run was invalid: it formed ratios as `gamma_i / gamma_j`.
+For valid small learned alphas, both FP32 cumulative products underflowed and
+produced `0/0`, which selected a token-recurrence fallback for every active
+block. Ratios now use differences of cumulative log-decays, so an underflowed
+absolute boundary decay does not poison a finite causal ratio. The dedicated
+underflow VJP test passes and the small smoke has zero fallback blocks.
+
+The corrected contended d12 screen (B=8, T=2048, 12 layers) is finite and
+decreases loss from 4.8534 to 1.6780. Its unprofiled median is **869.63 ms**
+or **18,840 tok/s**. A profiler run reports 58.0 ms forward-kernel self CUDA,
+18.4 ms solve self CUDA (768 calls, including solve VJPs), and 443.7 ms total
+CUDA self time; the eager per-block PyTorch VJP still leaves 1.27 s CPU self
+time in that profiled step. Thus the numerical regression is fixed, but this
+implementation remains below both the prior atomic path (~23.8k tok/s under
+its earlier contention) and the 60k tok/s promotion gate. A fused blocked VJP,
+not a reversible-gate pivot, is the justified next optimization.
+
+### Analytic blocked-VJP staging result
+
+The nested per-block PyTorch autograd VJP was replaced with explicit adjoints
+for the output/state equations, triangular solve, causal mask, Gram matrix,
+RHS factors, and cumulative log-decays. This is the exact algebra required by
+a future fused CUDA kernel, but it still dispatches the constituent batched
+matrix operations from PyTorch. The same finite d12 smoke now runs at **747.92
+ms**, or **21,906 tok/s**, with loss 4.8534 to 1.6780 and `31 passed` parity
+tests. This recovers the eager-autograd regression but is not a 60k promotion
+or a claim that the reverse is already Triton-fused.
+
+### Native setup-kernel investigation
+
+The d12 setup primitive now has a direct CUDA test: a 16x16 Triton tile builds
+the 64-token log-decays and WY system within `2e-5` of FP32 algebra, including
+multi-batch/head stride addressing. The initial NaNs were a concrete indexing
+bug—the kernel used K's wide sequence stride when loading beta—not a tensor
+core or reduction failure. As a standalone insertion this primitive reduced
+throughput to 11.8k tok/s because it added two launches and materialized each
+non-contiguous sequence chunk. It is deliberately not on the supported hot
+path; it must be fused with RHS/factor production before reintegration. The
+baseline after retaining only the verified primitive is 21,878 tok/s (`32
+passed`).
+
+The follow-up fused setup-plus-RHS kernel is also numerically validated on
+strided 64-token views (now `33 passed`). Its isolated cost is only 0.087 ms
+versus 0.059 ms for eager setup, but integrating it made the d12 step 1.14 s.
+The profiler identified 134.6 ms CPU self time in the custom backward and 384
+Triton setup launches: setup is not a profitable standalone phase. The kernel
+is retained and tested as a building block, but the next integration must fold
+it into a complete reverse block so it *replaces* launches rather than adding
+one per 64-token chunk.
+
+The first integrated reverse subphase is the 64-token gate VJP (ratio
+adjoints, both reductions, reverse cumulative sum, and alpha division). Its
+single-program Triton implementation matches the eager adjoint directly and
+raises the same smoke from 21,878 to **22,220 tok/s** (`34 passed`). This is a
+small but real 1.6% gain; it confirms that replacing several eager operations
+with one native reverse phase is viable, although the matrix/solve side still
+dominates the gap to 35k.
+
+The post-solve RHS adjoint is now fused in 16x16 d12 tiles. In isolation it is
+0.017 ms versus 0.047 ms for the eager factor updates. The short contention
+screen is noisy (22,426 tok/s), while a longer two-step-warmup screen reached
+**25,414 tok/s** at 644.68 ms/step with finite, decreasing loss. Treat the
+latter as directional until repeated under the same GPU contention, but it
+confirms the phase is beneficial rather than an algebraic or launch-cost
+regression. The remaining gap is still the block matrix/solve adjoint.
+
+For the widened 16x32 RHS tile, eight warps improved the longer screen to
+**26,014 tok/s** (629.81 ms); 16 warps regressed to 25,064 tok/s. The d12
+specialization therefore retains eight warps.
+
+The analytic VJP now materializes each strided B/H FP32 chunk operand once
+before its repeated matrix uses. This removes repeated implicit packing from
+the BMM/native paths and remains finite with `34 passed`; current contended
+multi-step samples are 25.7--25.9k tok/s, within the scheduler variance of
+the preceding 26.0k screen. Keep this layout for the next matrix-adjoint
+fusion, where a single dense layout is required anyway.
+
+### 35k CUDA admission: passed
+
+The highest-impact CUDA backend change was not the incomplete custom
+matrix-adjoint kernel: profiling showed 1.02 s host time around 403 ms of CUDA
+work, dominated by Python dispatch over 384 fixed 64-token reverse blocks.
+The default d12 CUDA backend compiles that analytic block VJP with Inductor,
+fusing its compact elementwise/copy work around the retained cuBLAS triangular
+solves. The Nanochat smoke can then capture its fixed B=8/T=2048 training step
+with `--cuda-graph`; capture required skipping synchronizing zero-alpha and
+zero-cotangent checks while the known-positive d12 graph is being recorded.
+
+On the contended RTX 5090, the command below passed the gate with a finite,
+decreasing loss and a four-sample post-warmup median of **452.60 ms**, or
+**36,200 tok/s** (range 451.60--454.76 ms):
+
+```
+uv run --extra dev --extra triton python examples/nanochat_smoke.py \
+  --nanochat-root ../nanochat --backend triton --depth 12 --width 768 --heads 6 \
+  --sequence-length 2048 --batch-size 8 --steps 6 --throughput-warmup 2
+```
+
+The screen reported 100% GPU utilization with two resident competing compute
+processes using 16,508 MiB and 13,438 MiB respectively. Compiled CUDA BF16
+operator parity (independent dimensions, tails, multi-batch gradients, and
+d12 T=64/71/2048) passed; the full suite is `36 passed`. This clears the 35k
+smoke gate with the compiled analytic CUDA path.
+
+The failed matrix-adjoint extension and its switches were removed after this
+admission: the compiled analytic VJP is both faster and easier to maintain.
+The smoke defaults to compiled blocks, CUDA graph replay, and TF32. Explicit
+slow opt-outs (`--no-compiled-block-vjp`, `--no-cuda-graph`, `--no-tf32`, or
+the `OPENGDN_DISABLE_*` environment variables) emit performance warnings.

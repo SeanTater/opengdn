@@ -10,7 +10,11 @@ never modified.
 from __future__ import annotations
 
 import argparse
+import os
+import statistics
+import subprocess
 import sys
+import warnings
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -57,7 +61,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--task", choices=("cyclic", "fixed-corpus"), default="cyclic")
     parser.add_argument("--documents", type=int, default=16)
-    parser.add_argument("--backend", choices=("reference", "chunkwise", "triton"), default="reference")
+    parser.add_argument("--backend", choices=("reference", "chunkwise", "triton"), default="triton")
     parser.add_argument("--depth", type=int, default=2)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--heads", type=int, default=4)
@@ -67,11 +71,27 @@ def main() -> None:
     parser.add_argument("--checkpoint-interval", type=int, default=4)
     parser.add_argument("--profile", action="store_true",
                         help="print a CUDA profiler table for the first post-warmup optimizer step")
+    parser.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True,
+                        help="capture fixed-shape forward/backward/optimizer steps (default: enabled)")
+    parser.add_argument("--compiled-block-vjp", action=argparse.BooleanOptionalAction, default=True,
+                        help="compile fixed 64-token GDN reverse blocks (default: enabled)")
+    parser.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=True,
+                        help="allow TF32 internal matrix products (default: enabled)")
     args = parser.parse_args()
     if not torch.cuda.is_available():
         raise RuntimeError("the Nanochat smoke test requires CUDA")
     if args.steps < 2:
         raise ValueError("--steps must be at least 2")
+    if not args.compiled_block_vjp:
+        os.environ["OPENGDN_DISABLE_COMPILED_BLOCK_VJP"] = "1"
+        warnings.warn("--no-compiled-block-vjp opts out of OpenGDN's measured fast backward path.", RuntimeWarning)
+    if args.tf32:
+        torch.set_float32_matmul_precision("high")
+    else:
+        os.environ["OPENGDN_DISABLE_TF32"] = "1"
+        warnings.warn("--no-tf32 opts out of OpenGDN's tensor-core acceleration.", RuntimeWarning)
+    if not args.cuda_graph:
+        warnings.warn("--no-cuda-graph leaves the fixed-shape GDN training step launch-bound.", RuntimeWarning)
 
     sys.path.insert(0, str(args.nanochat_root))
     from nanochat.common import COMPUTE_DTYPE
@@ -97,7 +117,7 @@ def main() -> None:
         block.attn = adapter
     model.train()
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.0)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.0, capturable=args.cuda_graph)
     positions = torch.arange(config.sequence_len, device=device).unsqueeze(0)
     # A fixed random corpus is deliberately harder than the cyclic task: the
     # next token is only determined by the document prefix, not the current
@@ -105,6 +125,40 @@ def main() -> None:
     # require the recurrent path to retain prefix-specific state.
     corpus = torch.randint(config.vocab_size, (args.documents, config.sequence_len + 1), device=device)
     corpus[:, 0] = torch.arange(args.documents, device=device) % config.vocab_size
+    graph = None
+    static_tokens = static_targets = static_loss = None
+    if args.cuda_graph:
+        # The GDN operator has a fixed B/T/H contract in this screen.  Capture
+        # its many reverse launches with the surrounding optimizer step; input
+        # batches are copied into stable graph buffers before each replay.
+        static_tokens = torch.empty((args.batch_size, config.sequence_len), device=device, dtype=torch.long)
+        static_targets = torch.empty_like(static_tokens)
+        if args.task == "fixed-corpus" and args.documents != args.batch_size:
+            raise ValueError("--cuda-graph fixed-corpus requires --documents to equal --batch-size")
+        if args.task == "cyclic":
+            warm_starts = torch.randint(config.vocab_size, (args.batch_size, 1), device=device)
+            static_tokens.copy_((warm_starts + positions) % config.vocab_size)
+            static_targets.copy_((static_tokens + 1) % config.vocab_size)
+        else:
+            static_tokens.copy_(corpus[:, :-1])
+            static_targets.copy_(corpus[:, 1:])
+        # Populate lazy optimizer state, library workspaces, and the GDN
+        # reverse after its initially-zero residual projection has updated.
+        # This also ensures an optional compiled block VJP is never compiled
+        # while CUDA graph capture is active. These are not reported steps.
+        for _ in range(2):
+            optimizer.zero_grad(set_to_none=True)
+            warm_loss = model(static_tokens, static_targets)
+            warm_loss.backward()
+            optimizer.step()
+            del warm_loss
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        optimizer.zero_grad(set_to_none=True)
+        with torch.cuda.graph(graph):
+            static_loss = model(static_tokens, static_targets)
+            static_loss.backward()
+            optimizer.step()
     initial_loss = final_loss = gdn_grad_norm = float("nan")
     measured_ms: list[float] = []
     for step in range(args.steps):
@@ -116,22 +170,31 @@ def main() -> None:
             # Nanochat's training loss uses ``view`` on targets, so provide
             # contiguous slices just as its packed dataloader does.
             tokens, targets = corpus[:, :-1].contiguous(), corpus[:, 1:].contiguous()
-        profile_step = args.profile and step == args.throughput_warmup
+        profile_step = args.profile and step == args.throughput_warmup and graph is None
         context = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]) \
             if profile_step else nullcontext()
         with context as profiler:
             start_event, end_event = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start_event.record()
-            optimizer.zero_grad(set_to_none=True)
-            loss = model(tokens, targets)
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"non-finite loss at step {step}: {loss.item()}")
-            loss.backward()
+            if graph is None:
+                optimizer.zero_grad(set_to_none=True)
+                loss = model(tokens, targets)
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"non-finite loss at step {step}: {loss.item()}")
+                loss.backward()
+                optimizer.step()
+            else:
+                assert static_tokens is not None and static_targets is not None and static_loss is not None
+                static_tokens.copy_(tokens)
+                static_targets.copy_(targets)
+                graph.replay()
+                loss = static_loss
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"non-finite graph loss at step {step}: {loss.item()}")
             gradient = model.transformer.h[0].attn.mixer.q_proj.weight.grad
             if gradient is None or not torch.isfinite(gradient).all():
                 raise RuntimeError("OpenGDN query projection did not receive finite gradients")
             gdn_grad_norm = gradient.float().norm().item()
-            optimizer.step()
             end_event.record()
             end_event.synchronize()
         if profile_step:
@@ -168,10 +231,26 @@ def main() -> None:
     else:
         print(f"PASS: initial_loss={initial_loss:.4f}, final_loss={final_loss:.4f}, gdn_q_grad_norm={gdn_grad_norm:.3e}")
     if measured_ms:
-        median_ms = sorted(measured_ms)[len(measured_ms) // 2]
+        median_ms = statistics.median(measured_ms)
         tokens_per_second = args.batch_size * config.sequence_len / (median_ms / 1e3)
         print(f"throughput: backend={args.backend} depth={args.depth} width={args.width} "
-              f"batch={args.batch_size} T={config.sequence_len} median_step_ms={median_ms:.2f} tok/s={tokens_per_second:,.0f}")
+              f"batch={args.batch_size} T={config.sequence_len} samples={len(measured_ms)} "
+              f"median_step_ms={median_ms:.2f} range_ms={min(measured_ms):.2f}-{max(measured_ms):.2f} "
+              f"median_tok/s={tokens_per_second:,.0f}")
+        # A shared GPU is the intended screen.  Capture a point-in-time
+        # contention annotation beside the multi-sample median, rather than
+        # presenting an isolated fast sample as a promotion result.
+        try:
+            gpu = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"], text=True
+            ).strip()
+            processes = subprocess.check_output(
+                ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"], text=True
+            ).strip().splitlines()
+            resident = "; ".join(processes) if processes else "none"
+            print(f"gpu_screen: utilization_percent,memory_used_mib={gpu}; resident_compute_memory_mib={resident}")
+        except (OSError, subprocess.CalledProcessError):
+            print("gpu_screen: unavailable")
 
 
 if __name__ == "__main__":

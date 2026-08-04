@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import warnings
 
 import torch
 from torch import Tensor, nn
@@ -10,7 +11,7 @@ from torch.nn import functional as F
 
 from .chunkwise import gated_delta_chunkwise
 from .reference import gated_delta
-from .triton import gated_delta_triton
+from .triton import OpenGDNPerformanceWarning, gated_delta_triton
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,7 @@ class GatedDeltaMixer(nn.Module):
         head_dim: int | None = None,
         conv_kernel_size: int = 4,
         norm_eps: float = 1e-6,
-        backend: str = "reference",
+        backend: str = "triton",
         chunk_size: int = 64,
         checkpoint_interval: int = 4,
     ) -> None:
@@ -107,6 +108,12 @@ class GatedDeltaMixer(nn.Module):
             raise ValueError("chunk_size must be at least 1")
         if checkpoint_interval < 1:
             raise ValueError("checkpoint_interval must be at least 1")
+        if backend != "triton":
+            warnings.warn(
+                f"OpenGDN backend={backend!r} is the slower explicit opt-out; use backend='triton' for the default CUDA path.",
+                OpenGDNPerformanceWarning,
+                stacklevel=2,
+            )
 
         self.d_model = d_model
         self.num_heads = num_heads
